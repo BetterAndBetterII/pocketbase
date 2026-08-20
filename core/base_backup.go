@@ -7,9 +7,11 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/pocketbase/pocketbase/tools/archive"
@@ -87,7 +89,7 @@ func (app *BaseApp) CreateBackup(ctx context.Context, name string) error {
 				txApp.DB().NewQuery("PRAGMA wal_checkpoint(TRUNCATE)").Execute()
 				txApp.AuxDB().NewQuery("PRAGMA wal_checkpoint(TRUNCATE)").Execute()
 
-				return archive.Create(txApp.DataDir(), tempPath, e.Exclude...)
+				return archiveDataDir(txApp.DataDir(), tempPath, e.Exclude...)
 			})
 		})
 		if createErr != nil {
@@ -419,4 +421,117 @@ func generateBackupName(app App, prefix string) string {
 		appName,
 		time.Now().UTC().Format("20060102150405"),
 	)
+}
+
+// archiveDataDir zips src into dest, excluding skipPaths.
+//
+// On Unix, live SQLite files are copied from a child process first.
+// Opening those files in-process would drop this process's POSIX
+// advisory locks (fcntl lock-on-close) and can split reader state
+// (see https://github.com/pocketbase/pocketbase/issues/7810).
+func archiveDataDir(src, dest string, skipPaths ...string) error {
+	if runtime.GOOS == "windows" {
+		return archive.Create(src, dest, skipPaths...)
+	}
+
+	staging := dest + "_src"
+	if err := os.MkdirAll(staging, os.ModePerm); err != nil {
+		return err
+	}
+	defer os.RemoveAll(staging)
+
+	if err := snapshotDirForBackup(src, staging, skipPaths...); err != nil {
+		return err
+	}
+
+	return archive.Create(staging, dest)
+}
+
+func snapshotDirForBackup(src, dest string, skipPaths ...string) error {
+	return filepath.WalkDir(src, func(path string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+
+		if shouldSkipBackupPath(rel, skipPaths) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+
+		target := filepath.Join(dest, rel)
+
+		if d.IsDir() {
+			return os.MkdirAll(target, os.ModePerm)
+		}
+
+		if err := os.MkdirAll(filepath.Dir(target), os.ModePerm); err != nil {
+			return err
+		}
+
+		if isSQLiteRuntimeFile(rel) {
+			return copyFileOutOfProcess(path, target)
+		}
+
+		if err := os.Link(path, target); err == nil {
+			return nil
+		}
+
+		return copyFileInProcess(path, target)
+	})
+}
+
+func shouldSkipBackupPath(rel string, skipPaths []string) bool {
+	rel = filepath.Clean(rel) + string(os.PathSeparator)
+	for _, ignore := range skipPaths {
+		ignore = filepath.Clean(ignore) + string(os.PathSeparator)
+		if strings.HasPrefix(rel, ignore) {
+			return true
+		}
+	}
+	return false
+}
+
+func isSQLiteRuntimeFile(rel string) bool {
+	if filepath.Dir(rel) != "." {
+		return false
+	}
+
+	name := filepath.Base(rel)
+	return name == "data.db" || strings.HasPrefix(name, "data.db-") ||
+		name == "auxiliary.db" || strings.HasPrefix(name, "auxiliary.db-")
+}
+
+func copyFileOutOfProcess(src, dst string) error {
+	out, err := exec.Command("cp", src, dst).CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("failed to copy %s: %w: %s", src, err, out)
+	}
+	return nil
+}
+
+func copyFileInProcess(src, dst string) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, os.ModePerm)
+	if err != nil {
+		return err
+	}
+	defer out.Close()
+
+	_, err = io.Copy(out, in)
+	return err
 }

@@ -2,10 +2,13 @@ package core_test
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -13,6 +16,8 @@ import (
 	"github.com/pocketbase/pocketbase/tests"
 	"github.com/pocketbase/pocketbase/tools/archive"
 	"github.com/pocketbase/pocketbase/tools/list"
+
+	_ "modernc.org/sqlite"
 )
 
 func TestCreateBackup(t *testing.T) {
@@ -161,4 +166,121 @@ func getEntryNames(entries []fs.DirEntry) []string {
 	}
 
 	return names
+}
+
+// TestCreateBackupFollowedBySQLiteBackupDoesNotSplitReaders is the
+// regression for https://github.com/pocketbase/pocketbase/issues/7810.
+//
+// On Linux, zipping the live SQLite files from the same process drops
+// POSIX advisory locks (lock-on-close). An external SQLite connection
+// can then treat itself as the last client, checkpoint, and unlink the
+// WAL. PocketBase's still-open connection keeps writing to that WAL, so
+// the live app and a fresh reader disagree on committed records.
+func TestCreateBackupFollowedBySQLiteBackupDoesNotSplitReaders(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX lock-on-close does not apply on Windows")
+	}
+
+	if mode := os.Getenv("PB_SQLITE_HELPER"); mode != "" {
+		if err := runSQLiteHelper(mode); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+
+	app, err := tests.NewTestAppWithConfig(core.BaseAppConfig{
+		DataMaxOpenConns: 1,
+		DataMaxIdleConns: 1,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer app.Cleanup()
+
+	collection := core.NewBaseCollection("backup_events")
+	collection.Fields.Add(&core.TextField{Name: "value", Required: true})
+	if err := app.Save(collection); err != nil {
+		t.Fatal(err)
+	}
+
+	saveBackupEvent(t, app, collection, "before")
+
+	if err := app.CreateBackup(context.Background(), "repro.zip"); err != nil {
+		t.Fatal(err)
+	}
+
+	dbPath := filepath.Join(app.DataDir(), "data.db")
+	backupPath := filepath.Join(app.DataDir(), "online-backup.db")
+
+	runSQLiteHelperProcess(t, "backup", dbPath, backupPath)
+
+	saveBackupEvent(t, app, collection, "after")
+
+	records, err := app.FindRecordsByFilter(collection, "", "", 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	freshCount := runSQLiteHelperProcess(t, "count", dbPath, "")
+
+	if len(records) != 2 {
+		t.Fatalf("PocketBase should see 2 committed records, got %d", len(records))
+	}
+	if freshCount != "2" {
+		t.Fatalf("fresh SQLite reader should see 2 committed records after backup, PocketBase=%d sqlite=%s", len(records), freshCount)
+	}
+}
+
+func saveBackupEvent(t *testing.T, app core.App, collection *core.Collection, value string) {
+	t.Helper()
+
+	record := core.NewRecord(collection)
+	record.Set("value", value)
+	if err := app.Save(record); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func runSQLiteHelperProcess(t *testing.T, mode, dbPath, extra string) string {
+	t.Helper()
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestCreateBackupFollowedBySQLiteBackupDoesNotSplitReaders$")
+	cmd.Env = append(os.Environ(),
+		"PB_SQLITE_HELPER="+mode,
+		"PB_SQLITE_DB="+dbPath,
+		"PB_SQLITE_EXTRA="+extra,
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("sqlite helper %s: %v\n%s", mode, err, out)
+	}
+
+	return strings.TrimSpace(string(out))
+}
+
+func runSQLiteHelper(mode string) error {
+	dbPath := os.Getenv("PB_SQLITE_DB")
+	extra := os.Getenv("PB_SQLITE_EXTRA")
+
+	db, err := sql.Open("sqlite", dbPath+"?_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)")
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+
+	switch mode {
+	case "backup":
+		_, err = db.Exec("VACUUM INTO '" + strings.ReplaceAll(extra, "'", "''") + "'")
+		return err
+	case "count":
+		var n int
+		if err := db.QueryRow("SELECT count(*) FROM backup_events").Scan(&n); err != nil {
+			return err
+		}
+		fmt.Print(n)
+		return nil
+	default:
+		return fmt.Errorf("unknown sqlite helper mode %q", mode)
+	}
 }
