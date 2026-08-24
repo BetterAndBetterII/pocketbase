@@ -1,12 +1,59 @@
 package apis_test
 
 import (
+	"encoding/json/v2"
+	"io"
 	"net/http"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
+	"github.com/pocketbase/dbx"
 	"github.com/pocketbase/pocketbase/core"
 	"github.com/pocketbase/pocketbase/tests"
 )
+
+const (
+	superuserAuthHeader = "eyJhbGciOiJIUzI1NiJ9.eyJpZCI6InN5d2JoZWNuaDQ2cmhtMCIsInR5cGUiOiJhdXRoIiwiY29sbGVjdGlvbklkIjoicGJjXzMxNDI2MzU4MjMiLCJleHAiOjI1MjQ2MDQ0NjEsInJlZnJlc2hhYmxlIjp0cnVlfQ.UXgO3j-0BumcugrFjbd7j0M4MQvbrLggLlcu_YNGjoY"
+	invalidUTF8LogID    = "ededa080-9f38-44fb-bf82-c8f53b310d91"
+)
+
+// insertLogWithInvalidUTF8Message stores a log row the way the request
+// logger does after percent-decoding %ED%A0%80, bypassing model export.
+func insertLogWithInvalidUTF8Message(t testing.TB, app *tests.TestApp, id, messagePrefix string) {
+	t.Helper()
+
+	_, err := app.AuxDB().Insert((&core.Log{}).TableName(), dbx.Params{
+		"id":      id,
+		"level":   0,
+		"message": messagePrefix + string([]byte{0xed, 0xa0, 0x80}),
+		"data":    `{"status":200,"type":"request","url":"/api/health?x=%ED%A0%80"}`,
+		"created": "2022-05-03 10:00:00.123Z",
+		"updated": "2022-05-03 10:00:00.123Z",
+	}).Execute()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertCompleteJSONBody(t testing.TB, res *http.Response) []byte {
+	t.Helper()
+
+	body, err := io.ReadAll(res.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !utf8.Valid(body) {
+		t.Fatalf("response body is not valid UTF-8: %q", body)
+	}
+
+	var parsed any
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		t.Fatalf("expected complete JSON body, got error %v (body %q)", err, body)
+	}
+
+	return body
+}
 
 func TestLogsList(t *testing.T) {
 	t.Parallel()
@@ -76,6 +123,94 @@ func TestLogsList(t *testing.T) {
 			},
 			ExpectedEvents: map[string]int{"*": 0},
 		},
+		{
+			Name:   "authorized as superuser + log message with invalid UTF-8",
+			Method: http.MethodGet,
+			URL:    "/api/logs?perPage=10",
+			Headers: map[string]string{
+				"Authorization": superuserAuthHeader,
+			},
+			BeforeTestFunc: func(t testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				if err := tests.StubLogsData(app); err != nil {
+					t.Fatal(err)
+				}
+				insertLogWithInvalidUTF8Message(t, app, invalidUTF8LogID, "GET /api/health?x=")
+			},
+			ExpectedStatus: 200,
+			ExpectedContent: []string{
+				`"page":1`,
+				`"totalItems":3`,
+				`"id":"873f2133-9f38-44fb-bf82-c8f53b310d91"`,
+				`"id":"f2133873-44fb-9f38-bf82-c918f53b310d"`,
+				`"id":"` + invalidUTF8LogID + `"`,
+				`"GET /api/health?x=`,
+			},
+			AfterTestFunc: func(t testing.TB, app *tests.TestApp, res *http.Response) {
+				body := assertCompleteJSONBody(t, res)
+
+				var parsed struct {
+					Items      []map[string]any `json:"items"`
+					TotalItems int              `json:"totalItems"`
+					Page       int              `json:"page"`
+					PerPage    int              `json:"perPage"`
+					TotalPages int              `json:"totalPages"`
+				}
+				if err := json.Unmarshal(body, &parsed); err != nil {
+					t.Fatal(err)
+				}
+				if parsed.TotalItems != 3 || parsed.Page != 1 || parsed.PerPage != 10 || parsed.TotalPages != 1 {
+					t.Fatalf("list envelope was truncated: %+v", parsed)
+				}
+				if len(parsed.Items) != 3 {
+					t.Fatalf("expected 3 items, got %d", len(parsed.Items))
+				}
+
+				var found string
+				for _, item := range parsed.Items {
+					id, _ := item["id"].(string)
+					if id == invalidUTF8LogID {
+						found, _ = item["message"].(string)
+						break
+					}
+				}
+				if found == "" {
+					t.Fatalf("missing invalid-utf8 log in items: %s", body)
+				}
+				if !utf8.ValidString(found) {
+					t.Fatalf("message is not valid UTF-8: %q", found)
+				}
+				if !strings.Contains(found, "\ufffd") {
+					t.Fatalf("expected U+FFFD replacement in message %q", found)
+				}
+				if !strings.HasPrefix(found, "GET /api/health?x=") {
+					t.Fatalf("expected request line prefix, got %q", found)
+				}
+			},
+			ExpectedEvents: map[string]int{"*": 0},
+		},
+		{
+			Name:   "authorized as superuser + fields picker + invalid UTF-8 message",
+			Method: http.MethodGet,
+			URL:    "/api/logs?fields=id,message&perPage=10",
+			Headers: map[string]string{
+				"Authorization": superuserAuthHeader,
+			},
+			BeforeTestFunc: func(t testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				if err := tests.StubLogsData(app); err != nil {
+					t.Fatal(err)
+				}
+				insertLogWithInvalidUTF8Message(t, app, invalidUTF8LogID, "GET /api/health?x=")
+			},
+			ExpectedStatus: 200,
+			ExpectedContent: []string{
+				`"totalItems":3`,
+				`"id":"` + invalidUTF8LogID + `"`,
+			},
+			AfterTestFunc: func(t testing.TB, app *tests.TestApp, res *http.Response) {
+				assertCompleteJSONBody(t, res)
+			},
+			ExpectedEvents: map[string]int{"*": 0},
+		},
 	}
 
 	for _, scenario := range scenarios {
@@ -137,6 +272,38 @@ func TestLogView(t *testing.T) {
 			ExpectedStatus: 200,
 			ExpectedContent: []string{
 				`"id":"873f2133-9f38-44fb-bf82-c8f53b310d91"`,
+			},
+			ExpectedEvents: map[string]int{"*": 0},
+		},
+		{
+			Name:   "authorized as superuser (log message with invalid UTF-8)",
+			Method: http.MethodGet,
+			URL:    "/api/logs/" + invalidUTF8LogID,
+			Headers: map[string]string{
+				"Authorization": superuserAuthHeader,
+			},
+			BeforeTestFunc: func(t testing.TB, app *tests.TestApp, e *core.ServeEvent) {
+				insertLogWithInvalidUTF8Message(t, app, invalidUTF8LogID, "GET /api/health?x=")
+			},
+			ExpectedStatus: 200,
+			ExpectedContent: []string{
+				`"id":"` + invalidUTF8LogID + `"`,
+				`"GET /api/health?x=`,
+			},
+			AfterTestFunc: func(t testing.TB, app *tests.TestApp, res *http.Response) {
+				body := assertCompleteJSONBody(t, res)
+
+				var parsed map[string]any
+				if err := json.Unmarshal(body, &parsed); err != nil {
+					t.Fatal(err)
+				}
+				if _, ok := parsed["level"]; !ok {
+					t.Fatalf("view JSON was truncated, missing level: %s", body)
+				}
+				msg, _ := parsed["message"].(string)
+				if !utf8.ValidString(msg) || !strings.Contains(msg, "\ufffd") {
+					t.Fatalf("expected valid UTF-8 message with U+FFFD, got %q", msg)
+				}
 			},
 			ExpectedEvents: map[string]int{"*": 0},
 		},

@@ -1,7 +1,10 @@
 package core
 
 import (
+	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/pocketbase/pocketbase/tools/types"
 )
@@ -42,13 +45,17 @@ func (l *Log) DBExport(app App) (map[string]any, error) {
 		"level":   l.Level,
 	}
 
-	// truncate the raw message bytes
-	// (this is expected to be very rare so it is ok even if multi-byte chars)
-	if int64(len(l.Message)) > defaultMaxLogMessageSize {
-		result["message"] = l.Message[:defaultMaxLogMessageSize]
-	} else {
-		result["message"] = l.Message
+	// truncate the raw message bytes, then replace any invalid UTF-8
+	// (truncation may split a multi-byte sequence; request lines may
+	// contain percent-decoded invalid UTF-8 such as U+D800)
+	msg := l.Message
+	if int64(len(msg)) > defaultMaxLogMessageSize {
+		msg = msg[:defaultMaxLogMessageSize]
 	}
+	if !utf8.ValidString(msg) {
+		msg = strings.ToValidUTF8(msg, string(utf8.RuneError))
+	}
+	result["message"] = msg
 
 	if len(l.Data) == 0 {
 		result["data"] = l.Data
@@ -84,4 +91,32 @@ func (l *Log) DBExport(app App) (map[string]any, error) {
 	}
 
 	return result, nil
+}
+
+// MarshalJSON implements the [json.Marshaler] interface.
+//
+// Invalid UTF-8 in Message or Data is replaced with U+FFFD so that
+// encoding/json/v2 cannot fail mid-stream after an HTTP 200 has already
+// been written (see GET /api/logs).
+func (l Log) MarshalJSON() ([]byte, error) {
+	type alias struct {
+		Id      string         `json:"id"`
+		Created types.DateTime `json:"created"`
+		Data    map[string]any `json:"data"`
+		Message string         `json:"message"`
+		Level   int            `json:"level"`
+	}
+
+	data := map[string]any(l.Data)
+	if data == nil {
+		data = map[string]any{}
+	}
+
+	return json.Marshal(alias{
+		Id:      l.Id,
+		Created: l.Created,
+		Data:    data,
+		Message: l.Message,
+		Level:   l.Level,
+	}, json.Deterministic(true), jsontext.AllowInvalidUTF8(true))
 }
