@@ -48,6 +48,15 @@
             transition: none !important;
         }
 
+        /* [#7821] fallback when CSS Anchor Positioning is unavailable */
+        @supports not (position-area: bottom) {
+            inset: auto;
+            top: 0;
+            left: 0;
+            margin: 0;
+            width: auto;
+        }
+
         &.left {
             position-area: bottom span-right;
         }

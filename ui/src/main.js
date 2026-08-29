@@ -7,6 +7,7 @@ import "./pb";
 import "./base/appHeader";
 import "./base/autoAccordionOpenOnError";
 import "./base/dropdownKeyboardNav";
+import "./base/dropdownPosition";
 import "./base/tooltip";
 import "./base/confirm";
 import "./base/dragline";
